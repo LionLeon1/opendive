@@ -59,7 +59,7 @@ Usa la API key que prefieras — o combina varias con **Failover Automático**:
 
 ### Ejecutar desde código fuente
 ```bash
-git clone <tu-repo-opendive>
+git clone https://github.com/LionLeon1/opendive.git
 cd opendive
 npm install
 npm start
