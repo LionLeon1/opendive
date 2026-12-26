@@ -2,11 +2,13 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Compass,
   Eraser,
+  GripHorizontal,
   Mic,
   MicOff,
   Send,
   Settings,
   Square,
+  X,
   Zap,
 } from 'lucide-react';
 import type { AgentStateSnapshot } from '../../shared/types';
@@ -274,10 +276,20 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           >
             <Settings size={14} />
           </button>
+
+          <button
+            type="button"
+            className="pill-btn"
+            onClick={() => window.opendive.hideCommandBar()}
+            title="Ocultar barra (Ctrl+Space para volver a abrir)"
+          >
+            <X size={14} />
+          </button>
         </div>
 
-        <div className="command-meta">
+        <div className="command-meta drag-handle">
           <span className="status-chip">
+            <GripHorizontal size={13} color="#64748b" />
             <span
               className={`status-dot ${
                 state.status === 'error' ? 'error' : isBusy || listening ? 'busy' : ''

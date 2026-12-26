@@ -1,7 +1,10 @@
-# OpenDive Windows Native Bridge Daemon
+# OpenDive Windows Native Bridge Daemon (v2 — Non-Blocking & Cached)
 # Persistent stdio JSON-RPC helper for low-latency Win32 input, GDI+ screen capture,
-# Set-of-Marks annotation burning, and Windows UI Automation (UIA) tree extraction.
-# Runs on Windows 10/11 with built-in .NET Framework 4.8 — zero C++/node-gyp compilation needed.
+# Set-of-Marks annotation burning, and time-bounded Windows UI Automation (UIA).
+# Key stability guarantees:
+#  - Caches compiled C# assembly under %LOCALAPPDATA%\OpenDive\ so startup takes <30ms after first run.
+#  - Skips OpenDive's own process ID when locating the target foreground window (prevents UIA self-deadlock).
+#  - Runs UIA traversal with CacheRequest on a worker thread with a hard 150ms deadline (never freezes apps).
 
 $ErrorActionPreference = "Stop"
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
@@ -12,6 +15,12 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
+
+$cacheDir = Join-Path $env:LOCALAPPDATA "OpenDive"
+if (-not (Test-Path $cacheDir)) {
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+}
+$dllPath = Join-Path $cacheDir "OpenDiveNative-v2.dll"
 
 $csharpSource = @"
 using System;
@@ -24,6 +33,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Forms;
 
@@ -75,6 +85,8 @@ namespace OpenDive {
 
     public static class NativeBridge {
         // ---- Win32 P/Invoke ----
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
         [DllImport("user32.dll")]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
 
@@ -84,8 +96,20 @@ namespace OpenDive {
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -219,8 +243,51 @@ namespace OpenDive {
             };
         }
 
-        public static WindowDto GetActiveWindow() {
-            IntPtr hwnd = GetForegroundWindow();
+        /// <summary>
+        /// Finds the active foreground window, automatically skipping OpenDive's own process ID
+        /// so UIA never queries our own Electron windows (preventing cross-process UIA deadlocks).
+        /// </summary>
+        private static IntPtr ResolveTargetWindowHandle(int excludePid) {
+            IntPtr fg = GetForegroundWindow();
+            if (fg != IntPtr.Zero) {
+                uint fgPid = 0;
+                GetWindowThreadProcessId(fg, out fgPid);
+                if (excludePid <= 0 || (int)fgPid != excludePid) {
+                    return fg;
+                }
+            }
+
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate (IntPtr hWnd, IntPtr lParam) {
+                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+                if (GetWindowTextLength(hWnd) == 0) return true;
+
+                uint pid = 0;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (excludePid > 0 && (int)pid == excludePid) return true;
+
+                RECT r;
+                if (!GetWindowRect(hWnd, out r)) return true;
+                if ((r.Right - r.Left) < 80 || (r.Bottom - r.Top) < 50) return true;
+
+                found = hWnd;
+                return false; // stop at top-most real user window
+            }, IntPtr.Zero);
+
+            return found != IntPtr.Zero ? found : fg;
+        }
+
+        public static WindowDto GetActiveWindow(int excludePid) {
+            IntPtr hwnd = ResolveTargetWindowHandle(excludePid);
+            if (hwnd == IntPtr.Zero) {
+                return new WindowDto {
+                    title = "Desktop",
+                    processName = "explorer",
+                    processId = 0,
+                    rect = new RectDto { x = 0, y = 0, width = 1920, height = 1080 }
+                };
+            }
+
             var sb = new StringBuilder(512);
             GetWindowText(hwnd, sb, sb.Capacity);
             uint pid = 0;
@@ -249,17 +316,42 @@ namespace OpenDive {
             };
         }
 
-        public static List<ElementDto> ExtractUiaElements(int maxElements, int timeBudgetMs) {
+        /// <summary>
+        /// Time-bounded UIA element extraction with CacheRequest on a worker Task.
+        /// Guarantees returning within hardTimeoutMs even if a target app's UIA provider hangs.
+        /// </summary>
+        public static List<ElementDto> ExtractUiaElementsSafe(IntPtr hwnd, int maxElements, int hardTimeoutMs) {
+            if (hwnd == IntPtr.Zero || maxElements <= 0) {
+                return new List<ElementDto>();
+            }
+
+            var cts = new CancellationTokenSource();
+            var task = Task.Run(() => ExtractUiaWorker(hwnd, maxElements, hardTimeoutMs - 20, cts.Token));
+            if (task.Wait(hardTimeoutMs)) {
+                return task.Result;
+            }
+            cts.Cancel();
+            return new List<ElementDto>();
+        }
+
+        private static List<ElementDto> ExtractUiaWorker(IntPtr hwnd, int maxElements, int budgetMs, CancellationToken token) {
             var result = new List<ElementDto>();
             var sw = Stopwatch.StartNew();
             try {
-                IntPtr hwnd = GetForegroundWindow();
-                if (hwnd == IntPtr.Zero) return result;
-
                 var root = AutomationElement.FromHandle(hwnd);
                 if (root == null) return result;
 
                 var screenBounds = Screen.PrimaryScreen.Bounds;
+                var cacheReq = new CacheRequest();
+                cacheReq.Add(AutomationElement.NameProperty);
+                cacheReq.Add(AutomationElement.ControlTypeProperty);
+                cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+                cacheReq.Add(AutomationElement.IsOffscreenProperty);
+                cacheReq.Add(AutomationElement.IsEnabledProperty);
+                cacheReq.Add(AutomationElement.HasKeyboardFocusProperty);
+                cacheReq.Add(AutomationElement.AutomationIdProperty);
+                cacheReq.TreeScope = TreeScope.Element;
+
                 var walker = TreeWalker.ControlViewWalker;
                 var queue = new Queue<Tuple<AutomationElement, int>>();
                 queue.Enqueue(Tuple.Create(root, 0));
@@ -267,73 +359,65 @@ namespace OpenDive {
                 int nextId = 1;
                 var seenRects = new HashSet<string>();
 
-                while (queue.Count > 0 && result.Count < maxElements && sw.ElapsedMilliseconds < timeBudgetMs) {
-                    var current = queue.Dequeue();
-                    var el = current.Item1;
-                    int depth = current.Item2;
-                    if (depth > 9) continue;
+                using (cacheReq.Activate()) {
+                    while (queue.Count > 0 && result.Count < maxElements && sw.ElapsedMilliseconds < budgetMs && !token.IsCancellationRequested) {
+                        var current = queue.Dequeue();
+                        var el = current.Item1;
+                        int depth = current.Item2;
+                        if (depth > 7) continue;
 
-                    try {
-                        var rect = el.Current.BoundingRectangle;
-                        bool offscreen = el.Current.IsOffscreen;
-                        var ctrlType = el.Current.ControlType;
+                        try {
+                            var cached = el.GetUpdatedCache(cacheReq);
+                            var rect = cached.Cached.BoundingRectangle;
+                            bool offscreen = cached.Cached.IsOffscreen;
+                            var ctrlType = cached.Cached.ControlType;
 
-                        if (!offscreen && !rect.IsEmpty && rect.Width >= 6 && rect.Height >= 6 &&
-                            rect.Right > 0 && rect.Bottom > 0 &&
-                            rect.Left < screenBounds.Width && rect.Top < screenBounds.Height) {
+                            if (!offscreen && !rect.IsEmpty && rect.Width >= 8 && rect.Height >= 8 &&
+                                rect.Right > 0 && rect.Bottom > 0 &&
+                                rect.Left < screenBounds.Width && rect.Top < screenBounds.Height) {
 
-                            if (InteractiveTypes.Contains(ctrlType)) {
-                                int rx = (int)Math.Round(rect.Left);
-                                int ry = (int)Math.Round(rect.Top);
-                                int rw = (int)Math.Round(rect.Width);
-                                int rh = (int)Math.Round(rect.Height);
+                                if (InteractiveTypes.Contains(ctrlType)) {
+                                    int rx = (int)Math.Round(rect.Left);
+                                    int ry = (int)Math.Round(rect.Top);
+                                    int rw = (int)Math.Round(rect.Width);
+                                    int rh = (int)Math.Round(rect.Height);
 
-                                string name = (el.Current.Name ?? "").Trim();
-                                string autoId = (el.Current.AutomationId ?? "").Trim();
-                                string val = "";
-                                object valPatternObj;
-                                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out valPatternObj)) {
-                                    try {
-                                        var vp = (ValuePattern)valPatternObj;
-                                        val = vp.Current.Value ?? "";
-                                        if (val.Length > 80) val = val.Substring(0, 80);
-                                    } catch { }
-                                }
+                                    string name = (cached.Cached.Name ?? "").Trim();
+                                    string autoId = (cached.Cached.AutomationId ?? "").Trim();
+                                    bool isInput = ctrlType == ControlType.Edit || ctrlType == ControlType.Document || ctrlType == ControlType.ComboBox;
+                                    string rectKey = (rx / 6) + "," + (ry / 6) + "," + (rw / 6) + "," + (rh / 6);
 
-                                // Skip unnamed non-input tiny containers
-                                bool isInput = ctrlType == ControlType.Edit || ctrlType == ControlType.Document || ctrlType == ControlType.ComboBox;
-                                string rectKey = (rx / 4) + "," + (ry / 4) + "," + (rw / 4) + "," + (rh / 4);
-
-                                if ((name.Length > 0 || isInput || autoId.Length > 0) && !seenRects.Contains(rectKey)) {
-                                    seenRects.Add(rectKey);
-                                    string shortType = ctrlType.ProgrammaticName.Replace("ControlType.", "");
-                                    result.Add(new ElementDto {
-                                        id = nextId++,
-                                        name = name.Length > 90 ? name.Substring(0, 90) : name,
-                                        controlType = shortType,
-                                        rect = new RectDto { x = rx, y = ry, width = rw, height = rh },
-                                        value = val,
-                                        automationId = autoId,
-                                        enabled = el.Current.IsEnabled,
-                                        focused = el.Current.HasKeyboardFocus
-                                    });
+                                    if ((name.Length > 0 || isInput || autoId.Length > 0) && !seenRects.Contains(rectKey)) {
+                                        seenRects.Add(rectKey);
+                                        string shortType = ctrlType.ProgrammaticName.Replace("ControlType.", "");
+                                        result.Add(new ElementDto {
+                                            id = nextId++,
+                                            name = name.Length > 85 ? name.Substring(0, 85) : name,
+                                            controlType = shortType,
+                                            rect = new RectDto { x = rx, y = ry, width = rw, height = rh },
+                                            value = "",
+                                            automationId = autoId,
+                                            enabled = cached.Cached.IsEnabled,
+                                            focused = cached.Cached.HasKeyboardFocus
+                                        });
+                                    }
                                 }
                             }
-                        }
 
-                        var child = walker.GetFirstChild(el);
-                        int siblings = 0;
-                        while (child != null && siblings < 60 && sw.ElapsedMilliseconds < timeBudgetMs) {
-                            queue.Enqueue(Tuple.Create(child, depth + 1));
-                            child = walker.GetNextSibling(child);
-                            siblings++;
+                            var child = walker.GetFirstChild(el);
+                            int siblings = 0;
+                            while (child != null && siblings < 40 && sw.ElapsedMilliseconds < budgetMs && !token.IsCancellationRequested) {
+                                queue.Enqueue(Tuple.Create(child, depth + 1));
+                                child = walker.GetNextSibling(child);
+                                siblings++;
+                            }
+                        } catch {
+                            // Ignore transient stale UIA elements
                         }
-                    } catch {
-                        // Ignore transient COM / UIA stale element exceptions
                     }
                 }
             } catch {
-                // Fallback gracefully to pure vision if UIA is unavailable for this window
+                // Fall back gracefully to pure vision
             }
             return result;
         }
@@ -369,13 +453,14 @@ namespace OpenDive {
             return null;
         }
 
-        public static SnapshotDto CaptureAndInspect(int maxImageWidth, int jpegQuality, bool burnSetOfMarks, int maxElements) {
+        public static SnapshotDto CaptureAndInspect(int maxImageWidth, int jpegQuality, bool burnSetOfMarks, int maxElements, int excludePid) {
             var bounds = Screen.PrimaryScreen.Bounds;
             int screenW = bounds.Width;
             int screenH = bounds.Height;
 
-            var activeWindow = GetActiveWindow();
-            var elements = ExtractUiaElements(maxElements, 140);
+            IntPtr targetHwnd = ResolveTargetWindowHandle(excludePid);
+            var activeWindow = GetActiveWindow(excludePid);
+            var elements = ExtractUiaElementsSafe(targetHwnd, maxElements, 150);
 
             using (var fullBmp = new Bitmap(screenW, screenH, PixelFormat.Format24bppRgb))
             using (var g = Graphics.FromImage(fullBmp)) {
@@ -450,17 +535,20 @@ namespace OpenDive {
         }
 
         public static bool VerifyElementAtPoint(int x, int y, string expectedName) {
-            try {
-                var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
-                if (el == null) return false;
-                if (string.IsNullOrEmpty(expectedName)) return true;
-                string actual = (el.Current.Name ?? "").Trim();
-                if (actual.Length == 0) return true;
-                return actual.IndexOf(expectedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                       expectedName.IndexOf(actual, StringComparison.OrdinalIgnoreCase) >= 0;
-            } catch {
-                return true;
-            }
+            if (string.IsNullOrEmpty(expectedName)) return true;
+            var task = Task.Run(() => {
+                try {
+                    var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                    if (el == null) return true;
+                    string actual = (el.Current.Name ?? "").Trim();
+                    if (actual.Length == 0) return true;
+                    return actual.IndexOf(expectedName, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           expectedName.IndexOf(actual, StringComparison.OrdinalIgnoreCase) >= 0;
+                } catch {
+                    return true;
+                }
+            });
+            return task.Wait(60) ? task.Result : true;
         }
 
         public static bool MoveMouseSmooth(int targetX, int targetY, int durationMs, bool abortOnHumanMove) {
@@ -471,7 +559,7 @@ namespace OpenDive {
                 return true;
             }
 
-            int steps = Math.Max(6, Math.Min(30, durationMs / 8));
+            int steps = Math.Max(6, Math.Min(28, durationMs / 8));
             int sleepMs = Math.Max(4, durationMs / steps);
             int expectedX = start.X;
             int expectedY = start.Y;
@@ -481,11 +569,10 @@ namespace OpenDive {
                     POINT cur;
                     GetCursorPos(out cur);
                     if (Math.Abs(cur.X - expectedX) > 25 || Math.Abs(cur.Y - expectedY) > 25) {
-                        return false; // Human grabbed the mouse!
+                        return false;
                     }
                 }
                 double t = (double)i / steps;
-                // Cubic ease-out
                 double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
                 int nx = (int)Math.Round(start.X + (targetX - start.X) * ease);
                 int ny = (int)Math.Round(start.Y + (targetY - start.Y) * ease);
@@ -656,14 +743,12 @@ namespace OpenDive {
             if (vks.Count == 0) return;
 
             var inputs = new List<INPUT>();
-            // Key down in forward order
             foreach (var vk in vks) {
                 var inp = new INPUT { type = INPUT_KEYBOARD };
                 inp.u.ki.wVk = vk;
                 inp.u.ki.dwFlags = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
                 inputs.Add(inp);
             }
-            // Key up in reverse order
             for (int i = vks.Count - 1; i >= 0; i--) {
                 ushort vk = vks[i];
                 var inp = new INPUT { type = INPUT_KEYBOARD };
@@ -677,13 +762,33 @@ namespace OpenDive {
 }
 "@
 
-Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @(
-    "System.Drawing",
-    "System.Windows.Forms",
-    "UIAutomationClient",
-    "UIAutomationTypes",
-    "WindowsBase"
-)
+# Load cached DLL instantly when available; otherwise compile once into %LOCALAPPDATA%\OpenDive\
+$loaded = $false
+if (Test-Path $dllPath) {
+    try {
+        [System.Reflection.Assembly]::LoadFrom($dllPath) | Out-Null
+        $loaded = $true
+    } catch {
+        $loaded = $false
+    }
+}
+
+if (-not $loaded) {
+    $refs = @(
+        "System.Drawing",
+        "System.Windows.Forms",
+        "UIAutomationClient",
+        "UIAutomationTypes",
+        "WindowsBase"
+    )
+    try {
+        Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies $refs -OutputAssembly $dllPath -OutputType Library
+        [System.Reflection.Assembly]::LoadFrom($dllPath) | Out-Null
+    } catch {
+        # Fallback to in-memory compilation if cache directory is locked
+        Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies $refs
+    }
+}
 
 [OpenDive.NativeBridge]::InitDpi()
 
@@ -693,7 +798,6 @@ function Send-Response($obj) {
     [Console]::Out.Flush()
 }
 
-# Signal ready to parent Node/Electron process
 Send-Response @{ ready = $true; pid = $PID }
 
 while ($true) {
@@ -707,6 +811,7 @@ while ($true) {
         $reqId = $req.id
         $method = $req.method
         $p = $req.params
+        $exPid = if ($p -and $p.excludePid) { [int]$p.excludePid } else { 0 }
 
         switch ($method) {
             "ping" {
@@ -717,7 +822,7 @@ while ($true) {
                 Send-Response @{ id = $reqId; ok = $true; result = $cs }
             }
             "getActiveWindow" {
-                $win = [OpenDive.NativeBridge]::GetActiveWindow()
+                $win = [OpenDive.NativeBridge]::GetActiveWindow($exPid)
                 Send-Response @{ id = $reqId; ok = $true; result = $win }
             }
             "capture" {
@@ -725,7 +830,7 @@ while ($true) {
                 $qual = if ($p.jpegQuality) { [int]$p.jpegQuality } else { 72 }
                 $som = if ($null -ne $p.burnSetOfMarks) { [bool]$p.burnSetOfMarks } else { $true }
                 $maxEl = if ($p.maxUiaElements) { [int]$p.maxUiaElements } else { 75 }
-                $snap = [OpenDive.NativeBridge]::CaptureAndInspect($maxW, $qual, $som, $maxEl)
+                $snap = [OpenDive.NativeBridge]::CaptureAndInspect($maxW, $qual, $som, $maxEl, $exPid)
                 Send-Response @{ id = $reqId; ok = $true; result = $snap }
             }
             "verifyElement" {

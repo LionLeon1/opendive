@@ -59,9 +59,9 @@ export class WindowsNativeBridge implements DesktopBridge {
       const startupTimeout = setTimeout(() => {
         if (!readyResolved) {
           readyResolved = true;
-          reject(new Error('Windows native bridge timed out during startup (15s).'));
+          reject(new Error('Windows native bridge timed out during startup (30s).'));
         }
-      }, 15_000);
+      }, 30_000);
 
       let stderrBuffer = '';
       child.stderr.on('data', (chunk: Buffer) => {
@@ -164,6 +164,7 @@ export class WindowsNativeBridge implements DesktopBridge {
       jpegQuality: config.jpegQuality,
       burnSetOfMarks: config.burnSetOfMarks,
       maxUiaElements: config.maxUiaElements,
+      excludePid: process.pid,
     });
     return {
       ...raw,
@@ -172,7 +173,7 @@ export class WindowsNativeBridge implements DesktopBridge {
   }
 
   async getActiveWindow(): Promise<ActiveWindowInfo> {
-    return this.call<ActiveWindowInfo>('getActiveWindow', {});
+    return this.call<ActiveWindowInfo>('getActiveWindow', { excludePid: process.pid });
   }
 
   async getCursorState(): Promise<CursorPollState> {

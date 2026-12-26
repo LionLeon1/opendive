@@ -26,12 +26,15 @@ import { VoiceTranscriber } from '../core/providers/VoiceTranscriber';
 import { SafetyGuard } from '../core/safety/SafetyGuard';
 
 let overlayWin: BrowserWindow | null = null;
+let commandBarWin: BrowserWindow | null = null;
+let safetyWin: BrowserWindow | null = null;
 let settingsWin: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let commandBarVisible = true;
+let isQuitting = false;
 
 let configStore: ConfigStore;
 let bridge: DesktopBridge;
+let bridgeReadyPromise: Promise<void> | null = null;
 let agent: SkydiveAgent;
 let transcriber: VoiceTranscriber;
 
@@ -62,7 +65,6 @@ function createElectronCipher(): SecretCipher {
 }
 
 function createTrayIcon(): Electron.NativeImage {
-  // Crisp embedded 16x16 sky-blue diamond PNG/SVG icon (zero external file dependency)
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
     <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#6366f1"/></linearGradient></defs>
     <rect width="32" height="32" rx="8" fill="#0f172a"/>
@@ -72,15 +74,57 @@ function createTrayIcon(): Electron.NativeImage {
   return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
 }
 
-function broadcastState(state: AgentStateSnapshot): void {
-  if (overlayWin && !overlayWin.isDestroyed()) {
-    overlayWin.webContents.send(IPC_CHANNELS.AGENT_STATE_UPDATED, state);
-  }
-  if (settingsWin && !settingsWin.isDestroyed()) {
-    settingsWin.webContents.send(IPC_CHANNELS.AGENT_STATE_UPDATED, state);
+function loadRendererPage(win: BrowserWindow, htmlFile: string): void {
+  if (isDev && process.env.VITE_DEV_SERVER_URL) {
+    void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}/${htmlFile}`);
+  } else {
+    void win.loadFile(path.resolve(__dirname, `../../renderer/${htmlFile}`));
   }
 }
 
+function syncAuxiliaryWindows(state: AgentStateSnapshot): void {
+  // Show passive fullscreen annotation overlay ONLY while something is drawn on screen
+  const needsOverlay =
+    state.cursor.visible ||
+    state.annotations.length > 0 ||
+    (state.showSomOverlay && state.somElements.length > 0);
+
+  if (overlayWin && !overlayWin.isDestroyed()) {
+    if (needsOverlay && !overlayWin.isVisible()) {
+      overlayWin.showInactive();
+    } else if (!needsOverlay && overlayWin.isVisible()) {
+      overlayWin.hide();
+    }
+  }
+
+  // Show compact Safety confirmation window ONLY when approval is pending
+  if (safetyWin && !safetyWin.isDestroyed()) {
+    if (state.pendingApproval && !safetyWin.isVisible()) {
+      safetyWin.center();
+      safetyWin.show();
+      safetyWin.focus();
+    } else if (!state.pendingApproval && safetyWin.isVisible()) {
+      safetyWin.hide();
+    }
+  }
+}
+
+function broadcastState(state: AgentStateSnapshot): void {
+  syncAuxiliaryWindows(state);
+  const targets = [overlayWin, commandBarWin, safetyWin, settingsWin];
+  for (const win of targets) {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(IPC_CHANNELS.AGENT_STATE_UPDATED, state);
+    }
+  }
+}
+
+/**
+ * Fullscreen 100% passive visual annotation canvas.
+ * NEVER focusable and ALWAYS click-through (setIgnoreMouseEvents(true)) so it
+ * can physically NEVER block clicks or freeze the Windows desktop.
+ * Hidden automatically when idle to avoid any Windows DWM/GPU overhead.
+ */
 function createOverlayWindow(): BrowserWindow {
   const display = screen.getPrimaryDisplay();
   const { x, y, width, height } = display.bounds;
@@ -91,6 +135,7 @@ function createOverlayWindow(): BrowserWindow {
     y,
     width,
     height,
+    show: false,
     transparent: true,
     frame: false,
     alwaysOnTop: true,
@@ -99,7 +144,7 @@ function createOverlayWindow(): BrowserWindow {
     movable: false,
     fullscreenable: false,
     hasShadow: false,
-    focusable: true,
+    focusable: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -107,23 +152,91 @@ function createOverlayWindow(): BrowserWindow {
     },
   });
 
-  // Stay above full-screen Windows apps and taskbar
-  win.setAlwaysOnTop(true, 'screen-saver');
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  // Start click-through; renderer enables interactive region when hovering bar/modals
-  win.setIgnoreMouseEvents(true, { forward: true });
+  win.setAlwaysOnTop(true, 'floating');
+  win.setIgnoreMouseEvents(true);
 
-  // Exclude OpenDive overlay from Windows screen capture (WDA_EXCLUDEFROMCAPTURE)
   if (cfg.capture.excludeOverlayFromCapture) {
     win.setContentProtection(true);
   }
 
-  if (isDev && process.env.VITE_DEV_SERVER_URL) {
-    void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}/index.html`);
-  } else {
-    void win.loadFile(path.resolve(__dirname, '../../renderer/index.html'));
+  loadRendererPage(win, 'index.html');
+  return win;
+}
+
+/**
+ * Compact floating bottom-center command bar window (740x285).
+ * Only occupies a small pill region — never covers or blocks the rest of Windows!
+ */
+function createCommandBarWindow(): BrowserWindow {
+  const { x, y, width, height } = screen.getPrimaryDisplay().workArea;
+  const cfg = configStore.get();
+  const barWidth = Math.min(740, width - 32);
+  const barHeight = 285;
+  const barX = Math.round(x + (width - barWidth) / 2);
+  const barY = Math.round(y + height - barHeight - 12);
+
+  const win = new BrowserWindow({
+    x: barX,
+    y: barY,
+    width: barWidth,
+    height: barHeight,
+    show: true,
+    transparent: true,
+    frame: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    resizable: false,
+    movable: true,
+    fullscreenable: false,
+    hasShadow: false,
+    title: 'OpenDive',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  if (cfg.capture.excludeOverlayFromCapture) {
+    win.setContentProtection(true);
   }
 
+  loadRendererPage(win, 'commandbar.html');
+
+  win.on('close', (e) => {
+    if (!isQuitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+
+  return win;
+}
+
+/**
+ * Compact centered modal dialog used solely for destructive action confirmations.
+ */
+function createSafetyWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 480,
+    height: 290,
+    show: false,
+    transparent: true,
+    frame: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    center: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  loadRendererPage(win, 'safety.html');
   return win;
 }
 
@@ -149,11 +262,7 @@ function openSettingsWindow(): void {
     },
   });
 
-  if (isDev && process.env.VITE_DEV_SERVER_URL) {
-    void settingsWin.loadURL(`${process.env.VITE_DEV_SERVER_URL}/settings.html`);
-  } else {
-    void settingsWin.loadFile(path.resolve(__dirname, '../../renderer/settings.html'));
-  }
+  loadRendererPage(settingsWin, 'settings.html');
 
   settingsWin.on('closed', () => {
     settingsWin = null;
@@ -161,14 +270,15 @@ function openSettingsWindow(): void {
 }
 
 function toggleCommandBar(forceVisible?: boolean): void {
-  commandBarVisible = forceVisible ?? !commandBarVisible;
-  if (!overlayWin || overlayWin.isDestroyed()) return;
-  overlayWin.webContents.send(IPC_CHANNELS.COMMAND_BAR_TOGGLE, commandBarVisible);
-  if (commandBarVisible) {
-    overlayWin.setIgnoreMouseEvents(false);
-    overlayWin.focus();
+  if (!commandBarWin || commandBarWin.isDestroyed()) return;
+  const shouldShow = forceVisible ?? !commandBarWin.isVisible();
+  if (shouldShow) {
+    commandBarWin.show();
+    commandBarWin.focus();
+    commandBarWin.webContents.send(IPC_CHANNELS.COMMAND_BAR_TOGGLE, true);
   } else {
-    overlayWin.setIgnoreMouseEvents(true, { forward: true });
+    commandBarWin.hide();
+    commandBarWin.webContents.send(IPC_CHANNELS.COMMAND_BAR_TOGGLE, false);
   }
 }
 
@@ -184,17 +294,15 @@ function registerShortcuts(): void {
     globalShortcut.register('Control+Space', () => toggleCommandBar());
   }
 
-  // Instant voice shortcut
   try {
     globalShortcut.register('Control+Shift+Space', () => {
       toggleCommandBar(true);
-      overlayWin?.webContents.send(IPC_CHANNELS.COMMAND_BAR_START_VOICE);
+      commandBarWin?.webContents.send(IPC_CHANNELS.COMMAND_BAR_START_VOICE);
     });
   } catch {
     // ignore
   }
 
-  // Global emergency stop shortcut
   try {
     globalShortcut.register('Control+Shift+Escape', () => {
       agent.stop('Detención de emergencia (Ctrl+Shift+Esc).');
@@ -219,7 +327,7 @@ function setupTray(): void {
         label: 'Hablar ahora (Ctrl+Shift+Space)',
         click: () => {
           toggleCommandBar(true);
-          overlayWin?.webContents.send(IPC_CHANNELS.COMMAND_BAR_START_VOICE);
+          commandBarWin?.webContents.send(IPC_CHANNELS.COMMAND_BAR_START_VOICE);
         },
       },
       { type: 'separator' },
@@ -247,7 +355,10 @@ function setupTray(): void {
       },
       {
         label: 'Salir de OpenDive',
-        click: () => app.quit(),
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
       },
     ]);
     tray?.setContextMenu(menu);
@@ -257,17 +368,33 @@ function setupTray(): void {
   tray.on('click', () => toggleCommandBar(true));
 }
 
+async function ensureBridgeReady(): Promise<void> {
+  if (!bridgeReadyPromise) {
+    bridgeReadyPromise = bridge.start();
+  }
+  await bridgeReadyPromise;
+}
+
 function registerIPC(): void {
   ipcMain.handle(IPC_CHANNELS.AGENT_SUBMIT_TEXT, async (_e, instruction: string) => {
-    // Let the overlay go click-through while the agent operates underlying Windows apps
-    overlayWin?.setIgnoreMouseEvents(true, { forward: true });
+    // Release keyboard focus from CommandBar so Windows returns focus to the target app
+    commandBarWin?.blur();
+    try {
+      await ensureBridgeReady();
+    } catch (err) {
+      agent.stop(
+        `No se pudo iniciar el puente de Windows: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
     void agent.runInstruction(instruction);
   });
 
   ipcMain.handle(IPC_CHANNELS.AGENT_SUBMIT_AUDIO, async (_e, payload: AudioSubmitPayload) => {
     const transcript = await transcriber.transcribe(configStore.get(), payload);
     if (transcript) {
-      overlayWin?.setIgnoreMouseEvents(true, { forward: true });
+      commandBarWin?.blur();
+      await ensureBridgeReady();
       void agent.runInstruction(transcript);
     }
     return { transcript };
@@ -296,13 +423,9 @@ function registerIPC(): void {
 
   ipcMain.handle(IPC_CHANNELS.AGENT_GET_STATE, () => agent.getState());
 
-  ipcMain.on(IPC_CHANNELS.OVERLAY_SET_INTERACTIVE, (_e, interactive: boolean) => {
-    if (!overlayWin || overlayWin.isDestroyed()) return;
-    if (interactive) {
-      overlayWin.setIgnoreMouseEvents(false);
-    } else {
-      overlayWin.setIgnoreMouseEvents(true, { forward: true });
-    }
+  // Overlay is permanently click-through now; keep IPC listener as safe no-op
+  ipcMain.on(IPC_CHANNELS.OVERLAY_SET_INTERACTIVE, () => {
+    // no-op: overlayWin is permanently non-interactive by design
   });
 
   ipcMain.on(IPC_CHANNELS.OVERLAY_HIDE_BAR, () => {
@@ -317,9 +440,9 @@ function registerIPC(): void {
 
   ipcMain.handle(IPC_CHANNELS.CONFIG_UPDATE, (_e, partial: Partial<AppConfig>) => {
     const updated = configStore.update(partial);
-    if (overlayWin && !overlayWin.isDestroyed()) {
-      overlayWin.setContentProtection(updated.capture.excludeOverlayFromCapture);
-    }
+    const protect = updated.capture.excludeOverlayFromCapture;
+    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.setContentProtection(protect);
+    if (commandBarWin && !commandBarWin.isDestroyed()) commandBarWin.setContentProtection(protect);
     registerShortcuts();
     agent.setMode(updated.mode);
     broadcastState(agent.getState());
@@ -345,13 +468,11 @@ if (!gotSingleInstanceLock) {
     toggleCommandBar(true);
   });
 
-  app.whenReady().then(async () => {
+  app.whenReady().then(() => {
     const configPath = path.join(app.getPath('userData'), 'opendive-config.json');
     configStore = new ConfigStore(configPath, createElectronCipher());
 
     bridge = process.platform === 'win32' ? new WindowsNativeBridge() : new MockDesktopBridge();
-    await bridge.start();
-
     transcriber = new VoiceTranscriber();
     agent = new SkydiveAgent({
       bridge,
@@ -362,11 +483,20 @@ if (!gotSingleInstanceLock) {
     });
 
     registerIPC();
+
+    // Create lightweight windows immediately — NEVER block app launch on bridge compilation!
     overlayWin = createOverlayWindow();
+    commandBarWin = createCommandBarWindow();
+    safetyWin = createSafetyWindow();
     setupTray();
     registerShortcuts();
 
-    // If user hasn't added any API key yet, open Settings automatically on first launch
+    // Warm up the Windows native bridge quietly in the background
+    bridgeReadyPromise = bridge.start().catch((err) => {
+      bridgeReadyPromise = null;
+      console.error('Windows bridge warm-up failed:', err);
+    });
+
     const cfg = configStore.get();
     const hasAnyKey = Object.values(cfg.providers).some(
       (p) => (p.enabled && p.apiKey.trim().length > 0) || (p.id === 'ollama' && p.enabled),
@@ -376,12 +506,16 @@ if (!gotSingleInstanceLock) {
     }
   });
 
+  app.on('before-quit', () => {
+    isQuitting = true;
+  });
+
   app.on('will-quit', async () => {
     globalShortcut.unregisterAll();
     await bridge?.stop();
   });
 
   app.on('window-all-closed', () => {
-    // Keep OpenDive running quietly in the Windows System Tray
+    // Keep OpenDive alive quietly in System Tray
   });
 }

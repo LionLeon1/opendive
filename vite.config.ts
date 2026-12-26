@@ -19,6 +19,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         overlay: path.resolve(__dirname, 'src/renderer/index.html'),
+        commandbar: path.resolve(__dirname, 'src/renderer/commandbar.html'),
+        safety: path.resolve(__dirname, 'src/renderer/safety.html'),
         settings: path.resolve(__dirname, 'src/renderer/settings.html'),
       },
     },
