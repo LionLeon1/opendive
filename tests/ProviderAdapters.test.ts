@@ -133,4 +133,65 @@ describe('Multi-Provider Streaming Adapters & Failover', () => {
     expect(failedFrom).toBe('gemini');
     expect(out).toContain('Recovered via OpenAI');
   });
+
+  it('sends x-goog-api-key header and falls back to Vertex AI Express Mode for AQ. keys on HTTP 401', async () => {
+    const requestedUrls: string[] = [];
+    const seenHeaders: Array<string | null> = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const headers = new Headers(init?.headers);
+      seenHeaders.push(headers.get('x-goog-api-key'));
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return new Response('API key not valid', { status: 401 });
+      }
+      return makeSSEResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"DONE \\"Vertex Express OK\\""}]}}]}\n\n',
+      ]);
+    };
+
+    const cfg = createDefaultConfig();
+    const provider = new GeminiProvider(
+      { ...cfg.providers.gemini, apiKey: 'AQ.Ab8test-vertex-express-key' },
+      fakeFetch,
+    );
+
+    let out = '';
+    for await (const c of provider.streamCompletion({
+      messages: [{ role: 'user', text: 'ping' }],
+    })) {
+      out += c;
+    }
+
+    expect(requestedUrls[0]).toContain('generativelanguage.googleapis.com');
+    expect(requestedUrls[0]).not.toContain('key=');
+    expect(seenHeaders[0]).toBe('AQ.Ab8test-vertex-express-key');
+    expect(requestedUrls[1]).toContain('aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen');
+    expect(out).toContain('Vertex Express OK');
+  });
+
+  it('lists live models from Gemini API', async () => {
+    const fakeFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const cfg = createDefaultConfig();
+    const provider = new GeminiProvider(
+      { ...cfg.providers.gemini, apiKey: 'AQ.Ab8studio-key' },
+      fakeFetch,
+    );
+
+    const models = await provider.listModels();
+    expect(models).toEqual(['gemini-4-hydrogen', 'gemini-4-neon']);
+  });
 });

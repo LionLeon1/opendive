@@ -122,22 +122,41 @@ export class AnthropicProvider implements AIProvider {
     }
   }
 
+  async listModels(): Promise<string[]> {
+    if (!this.apiKey) return [];
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}/models`, {
+        headers: {
+          'x-api-key': this.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { data?: Array<{ id?: string }> };
+      return (data.data ?? []).map((m) => m.id || '').filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
   async testConnection(): Promise<ConnectionTestResult> {
     const started = Date.now();
     try {
       let out = '';
       for await (const chunk of this.streamCompletion({
         messages: [{ role: 'user', text: 'Reply with OK only.' }],
-        maxTokens: 8,
+        maxTokens: 16,
         temperature: 0,
       })) {
         out += chunk;
         if (out.length >= 2) break;
       }
+      const models = await this.listModels();
       return {
         ok: true,
         latencyMs: Date.now() - started,
-        message: `Connected to Anthropic (${this.model})`,
+        message: `Conectado a Anthropic (${this.model})`,
+        availableModels: models.length > 0 ? models : undefined,
       };
     } catch (err) {
       return {

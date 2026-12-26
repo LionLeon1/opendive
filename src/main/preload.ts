@@ -28,6 +28,7 @@ const CHANNELS = {
   CONFIG_GET: 'config:get',
   CONFIG_UPDATE: 'config:update',
   CONFIG_TEST_PROVIDER: 'config:test-provider',
+  CONFIG_LIST_MODELS: 'config:list-models',
   AGENT_STATE_UPDATED: 'agent:state-updated',
   COMMAND_BAR_TOGGLE: 'command-bar:toggle',
   COMMAND_BAR_START_VOICE: 'command-bar:start-voice',
@@ -56,6 +57,8 @@ const api: OpenDiveAPI = {
   updateConfig: (partial: Partial<AppConfig>) => ipcRenderer.invoke(CHANNELS.CONFIG_UPDATE, partial),
   testProvider: (providerId: ProviderId): Promise<ProviderTestResult> =>
     ipcRenderer.invoke(CHANNELS.CONFIG_TEST_PROVIDER, providerId),
+  listProviderModels: (providerId: ProviderId): Promise<string[]> =>
+    ipcRenderer.invoke(CHANNELS.CONFIG_LIST_MODELS, providerId),
 
   onAgentStateUpdated: (callback: (state: AgentStateSnapshot) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: AgentStateSnapshot) => callback(state);

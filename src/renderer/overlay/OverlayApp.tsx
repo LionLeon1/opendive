@@ -6,7 +6,7 @@ const INITIAL_STATE: AgentStateSnapshot = {
   status: 'idle',
   mode: 'act',
   activeProvider: 'gemini',
-  activeModel: 'gemini-2.5-flash',
+  activeModel: 'gemini-4-hydrogen',
   currentInstruction: '',
   stepCount: 0,
   cursor: { visible: false, x: 0, y: 0 },

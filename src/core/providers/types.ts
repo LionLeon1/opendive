@@ -18,6 +18,7 @@ export interface ConnectionTestResult {
   ok: boolean;
   latencyMs: number;
   message: string;
+  availableModels?: string[];
 }
 
 export interface AIProvider {
@@ -25,6 +26,7 @@ export interface AIProvider {
   readonly model: string;
   readonly supportsVision: boolean;
   streamCompletion(options: StreamOptions): AsyncGenerator<string, void, unknown>;
+  listModels(): Promise<string[]>;
   testConnection(): Promise<ConnectionTestResult>;
 }
 
@@ -61,7 +63,6 @@ export async function* parseSSEStream(
       }
     }
 
-    // Flush trailing line if present
     const trailing = buffer.trim();
     if (trailing.startsWith('data:')) {
       const data = trailing.slice(5).trim();

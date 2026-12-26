@@ -25,6 +25,7 @@ export const IPC_CHANNELS = {
   CONFIG_GET: 'config:get',
   CONFIG_UPDATE: 'config:update',
   CONFIG_TEST_PROVIDER: 'config:test-provider',
+  CONFIG_LIST_MODELS: 'config:list-models',
 
   // Main -> Renderer push events
   AGENT_STATE_UPDATED: 'agent:state-updated',
@@ -46,6 +47,7 @@ export interface ProviderTestResult {
   ok: boolean;
   latencyMs: number;
   message: string;
+  availableModels?: string[];
 }
 
 export interface OpenDiveAPI {
@@ -65,6 +67,7 @@ export interface OpenDiveAPI {
   getConfig(): Promise<AppConfig>;
   updateConfig(partial: Partial<AppConfig>): Promise<AppConfig>;
   testProvider(providerId: ProviderId): Promise<ProviderTestResult>;
+  listProviderModels(providerId: ProviderId): Promise<string[]>;
 
   onAgentStateUpdated(callback: (state: AgentStateSnapshot) => void): () => void;
   onCommandBarToggle(callback: (visible: boolean) => void): () => void;

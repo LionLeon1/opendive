@@ -537,6 +537,14 @@ function registerIPC(): void {
     const adapter = createProviderAdapter(profile);
     return adapter.testConnection();
   });
+
+  ipcMain.handle(IPC_CHANNELS.CONFIG_LIST_MODELS, async (_e, providerId: ProviderId) => {
+    const cfg = configStore.get();
+    const profile = cfg.providers[providerId];
+    if (!profile) return [];
+    const adapter = createProviderAdapter(profile);
+    return adapter.listModels();
+  });
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

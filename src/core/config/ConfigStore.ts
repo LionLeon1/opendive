@@ -102,6 +102,16 @@ export class ConfigStore {
 
   private load(): AppConfig {
     const defaults = createDefaultConfig();
+    const retiredModelMap: Record<string, string> = {
+      'gemini-2.5-flash': 'gemini-4-hydrogen',
+      'gemini-2.5-pro': 'gemini-4-neon',
+      'gemini-2.0-flash': 'gemini-3.8-flash',
+      'claude-sonnet-4-20250514': 'claude-sonnet-5-6',
+      'claude-3-5-haiku-latest': 'claude-haiku-5-5',
+      'claude-opus-4-20250514': 'claude-opus-5-6',
+      'google/gemini-2.5-flash': 'google/gemini-4-hydrogen',
+    };
+
     try {
       if (!fs.existsSync(this.filePath)) {
         return defaults;
@@ -113,9 +123,12 @@ export class ConfigStore {
           const key = id as ProviderId;
           if (!mergedProviders[key]) continue;
           const decryptedKey = profile.apiKey ? this.cipher.decrypt(profile.apiKey) : '';
+          const rawModel = profile.model ?? mergedProviders[key].model;
+          const migratedModel = retiredModelMap[rawModel] ?? rawModel;
           mergedProviders[key] = {
             ...mergedProviders[key],
             ...profile,
+            model: migratedModel,
             apiKey: decryptedKey,
           };
         }

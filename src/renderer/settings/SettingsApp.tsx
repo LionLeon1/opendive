@@ -4,6 +4,7 @@ import {
   Cpu,
   KeyRound,
   Mic,
+  RefreshCw,
   Save,
   Shield,
   Sliders,
@@ -25,19 +26,43 @@ const PROVIDER_ORDER: ProviderId[] = [
 ];
 
 const MODEL_SUGGESTIONS: Record<ProviderId, string[]> = {
-  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
-  openai: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini'],
-  anthropic: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-latest', 'claude-opus-4-20250514'],
+  gemini: [
+    'gemini-4-hydrogen',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-4-neon',
+    'gemini-4-carbon',
+    'gemini-helium',
+  ],
+  openai: [
+    'gpt-6.1-terra',
+    'gpt-6.1-sol',
+    'gpt-6-luna',
+    'gpt-5.6-sol',
+    'gpt-5',
+    'gpt-4.1',
+    'gpt-4.1-mini',
+    'gpt-4o',
+  ],
+  anthropic: [
+    'claude-sonnet-5-6',
+    'claude-haiku-5-5',
+    'claude-opus-5-6',
+    'claude-fable-5-2',
+    'claude-sonnet-4-6',
+    'claude-haiku-4-5',
+  ],
   openrouter: [
-    'google/gemini-2.5-flash',
-    'anthropic/claude-sonnet-4',
-    'openai/gpt-4o',
+    'google/gemini-4-hydrogen',
+    'google/gemini-3.8-flash',
+    'anthropic/claude-sonnet-5.6',
+    'openai/gpt-6.1-terra',
     'qwen/qwen2.5-vl-72b-instruct',
   ],
   groq: [
-    'meta-llama/llama-4-scout-17b-16e-instruct',
-    'meta-llama/llama-4-maverick-17b-128e-instruct',
     'llama-3.3-70b-versatile',
+    'openai/gpt-oss-120b',
+    'meta-llama/llama-4-scout-17b-16e-instruct',
   ],
   ollama: ['qwen2.5vl:7b', 'llama3.2-vision:11b', 'gemma3:12b'],
   custom: ['local-model'],
@@ -50,6 +75,8 @@ export const SettingsApp: React.FC = () => {
   const [savedNotice, setSavedNotice] = useState(false);
   const [testResults, setTestResults] = useState<Partial<Record<ProviderId, ProviderTestResult>>>({});
   const [testingId, setTestingId] = useState<ProviderId | null>(null);
+  const [liveModels, setLiveModels] = useState<Partial<Record<ProviderId, string[]>>>({});
+  const [loadingModelsId, setLoadingModelsId] = useState<ProviderId | null>(null);
 
   useEffect(() => {
     void window.opendive.getConfig().then(setConfig);
@@ -97,8 +124,24 @@ export const SettingsApp: React.FC = () => {
     try {
       const res = await window.opendive.testProvider(id);
       setTestResults((prev) => ({ ...prev, [id]: res }));
+      if (res.availableModels && res.availableModels.length > 0) {
+        setLiveModels((prev) => ({ ...prev, [id]: res.availableModels }));
+      }
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const loadLiveModels = async (id: ProviderId) => {
+    await persist(config);
+    setLoadingModelsId(id);
+    try {
+      const list = await window.opendive.listProviderModels(id);
+      if (list.length > 0) {
+        setLiveModels((prev) => ({ ...prev, [id]: list }));
+      }
+    } finally {
+      setLoadingModelsId(null);
     }
   };
 
@@ -228,6 +271,15 @@ export const SettingsApp: React.FC = () => {
                       </label>
                       <button
                         className="pill-btn"
+                        disabled={loadingModelsId === id}
+                        onClick={() => void loadLiveModels(id)}
+                        title="Consultar los modelos disponibles directamente en tu cuenta"
+                      >
+                        <RefreshCw size={12} />
+                        <span>{loadingModelsId === id ? 'Cargando…' : 'Cargar modelos'}</span>
+                      </button>
+                      <button
+                        className="pill-btn"
                         disabled={testingId === id}
                         onClick={() => void runTest(id)}
                       >
@@ -239,7 +291,14 @@ export const SettingsApp: React.FC = () => {
                   <div className="field-grid">
                     {needsKey && (
                       <div className="field">
-                        <label>API Key</label>
+                        <label>
+                          API Key{' '}
+                          {id === 'gemini' && (
+                            <span style={{ color: '#64748b' }}>
+                              (acepta AQ. de AI Studio y Vertex Express)
+                            </span>
+                          )}
+                        </label>
                         <input
                           type="password"
                           placeholder={`Pega tu API key de ${p.name}…`}
@@ -250,14 +309,23 @@ export const SettingsApp: React.FC = () => {
                     )}
 
                     <div className="field">
-                      <label>Modelo</label>
+                      <label>
+                        Modelo{' '}
+                        {liveModels[id] && (
+                          <span style={{ color: '#4ade80' }}>
+                            ({liveModels[id]!.length} disponibles en vivo)
+                          </span>
+                        )}
+                      </label>
                       <input
                         list={`models-${id}`}
                         value={p.model}
                         onChange={(e) => updateProvider(id, { model: e.target.value })}
                       />
                       <datalist id={`models-${id}`}>
-                        {MODEL_SUGGESTIONS[id].map((m) => (
+                        {Array.from(
+                          new Set([...(liveModels[id] ?? []), ...MODEL_SUGGESTIONS[id]]),
+                        ).map((m) => (
                           <option key={m} value={m} />
                         ))}
                       </datalist>
@@ -325,7 +393,7 @@ export const SettingsApp: React.FC = () => {
                   >
                     <option value="groq">Groq Whisper (whisper-large-v3-turbo — ultrarrápido)</option>
                     <option value="openai">OpenAI Whisper (whisper-1)</option>
-                    <option value="gemini">Google Gemini Audio (gemini-2.5-flash)</option>
+                    <option value="gemini">Google Gemini Audio (gemini-4-hydrogen)</option>
                     <option value="local-whisper">Whisper Local (whisper.cpp / faster-whisper)</option>
                     <option value="none">Desactivado (solo texto)</option>
                   </select>

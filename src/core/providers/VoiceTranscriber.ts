@@ -132,33 +132,49 @@ export class VoiceTranscriber {
     mimeType: string,
     language: string,
   ): Promise<string> {
+    const key = apiKey.trim();
     const cleanBase = baseUrl.replace(/\/+$/, '');
-    const url = `${cleanBase}/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
     const langHint = language && language !== 'auto' ? ` Language hint: ${language}.` : '';
-
-    const res = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inline_data: {
-                  mime_type: mimeType.split(';')[0] || 'audio/webm',
-                  data: audioBase64,
-                },
+    const body = JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inline_data: {
+                mime_type: mimeType.split(';')[0] || 'audio/webm',
+                data: audioBase64,
               },
-              {
-                text: `Transcribe the spoken desktop command verbatim. Output ONLY the transcript text with no quotes or commentary.${langHint}`,
-              },
-            ],
-          },
-        ],
-        generationConfig: { temperature: 0, maxOutputTokens: 200 },
-      }),
+            },
+            {
+              text: `Transcribe the spoken desktop command verbatim. Output ONLY the transcript text with no quotes or commentary.${langHint}`,
+            },
+          ],
+        },
+      ],
+      generationConfig: { temperature: 0, maxOutputTokens: 200 },
     });
+
+    const post = (endpoint: string) =>
+      this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key,
+        },
+        body,
+      });
+
+    let res = await post(`${cleanBase}/models/gemini-4-hydrogen:generateContent`);
+    if (
+      (res.status === 401 || res.status === 403) &&
+      cleanBase.includes('generativelanguage.googleapis.com') &&
+      key.startsWith('AQ.')
+    ) {
+      res = await post(
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen:generateContent',
+      );
+    }
 
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
