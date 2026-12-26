@@ -1,0 +1,30 @@
+appId: org.opendive.desktop
+productName: OpenDive
+copyright: Copyright © 2026 OpenDive Contributors
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+extraResources:
+  - from: native
+    to: native
+    filter:
+      - "**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: OpenDive
+portable:
+  artifactName: OpenDive-${version}-portable-win-x64.exe
