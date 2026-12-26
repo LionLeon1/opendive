@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   app,
   BrowserWindow,
@@ -40,6 +42,15 @@ let transcriber: VoiceTranscriber;
 
 const isDev = !app.isPackaged && Boolean(process.env.VITE_DEV_SERVER_URL);
 
+function appendLog(msg: string): void {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'opendive.log');
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+  } catch {
+    // ignore logging failure
+  }
+}
+
 function createElectronCipher(): SecretCipher {
   return {
     encrypt(plain: string): string {
@@ -64,17 +75,85 @@ function createElectronCipher(): SecretCipher {
   };
 }
 
+/**
+ * Generates a crisp 16x16 RGBA PNG icon in memory (Windows Tray requires PNG/ICO, not SVG).
+ */
 function createTrayIcon(): Electron.NativeImage {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#6366f1"/></linearGradient></defs>
-    <rect width="32" height="32" rx="8" fill="#0f172a"/>
-    <path d="M16 5 L26 16 L16 27 L6 16 Z" fill="url(#g)"/>
-    <circle cx="16" cy="16" r="4" fill="#ffffff"/>
-  </svg>`;
-  return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+  const size = 16;
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  for (let y = 0; y < size; y++) {
+    const rowStart = y * (size * 4 + 1);
+    raw[rowStart] = 0; // PNG filter type None
+    for (let x = 0; x < size; x++) {
+      const px = rowStart + 1 + x * 4;
+      const dx = Math.abs(x - 7.5);
+      const dy = Math.abs(y - 7.5);
+      const dist = dx + dy;
+      if (dist <= 2.2) {
+        // White center dot
+        raw[px] = 255;
+        raw[px + 1] = 255;
+        raw[px + 2] = 255;
+        raw[px + 3] = 255;
+      } else if (dist <= 6.8) {
+        // Sky-blue to indigo gradient diamond
+        const t = y / (size - 1);
+        raw[px] = Math.round(56 + (99 - 56) * t);
+        raw[px + 1] = Math.round(189 + (102 - 189) * t);
+        raw[px + 2] = Math.round(248 + (241 - 248) * t);
+        raw[px + 3] = 255;
+      } else {
+        // Dark rounded background
+        raw[px] = 15;
+        raw[px + 1] = 23;
+        raw[px + 2] = 42;
+        raw[px + 3] = 235;
+      }
+    }
+  }
+
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf: Buffer): number => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crcBuf]);
+  };
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  return nativeImage.createFromBuffer(png);
 }
 
 function loadRendererPage(win: BrowserWindow, htmlFile: string): void {
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    appendLog(`[${htmlFile}] did-fail-load (${code}): ${desc} url=${url}`);
+  });
+  win.webContents.on('console-message', (_e, level, message) => {
+    if (level >= 2) appendLog(`[${htmlFile}] console(${level}): ${message}`);
+  });
+
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}/${htmlFile}`);
   } else {

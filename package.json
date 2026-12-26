@@ -1,6 +1,6 @@
 {
   "name": "opendive",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Open-source real-time AI desktop agent for Windows inspired by OpenAI Skydive — bring your own API key from any AI provider.",
   "main": "dist/main/main/index.js",
   "author": "OpenDive Contributors",
